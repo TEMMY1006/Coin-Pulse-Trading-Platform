@@ -19,6 +19,11 @@ if (!JWT_SECRET || !DATABASE_URL) {
   process.exit(1);
 }
 
+if (typeof fetch !== "function") {
+  console.error("ERROR: Node.js 18 or newer is required.");
+  process.exit(1);
+}
+
 const pool = new Pool({
   connectionString: DATABASE_URL,
   ssl:
@@ -27,9 +32,27 @@ const pool = new Pool({
       : undefined,
 });
 
+const allowedOrigins = (
+  process.env.FRONTEND_URL || "http://localhost:5173"
+)
+  .split(",")
+  .map((origin) => origin.trim())
+  .filter(Boolean);
+
 app.use(
   cors({
-    origin: process.env.FRONTEND_URL || "http://localhost:5173",
+    origin(origin, callback) {
+      // Allow server-to-server and local tools without an Origin header.
+      if (!origin || allowedOrigins.includes(origin)) {
+        return callback(null, true);
+      }
+
+      return callback(
+        new Error("This frontend origin is not allowed by CORS.")
+      );
+    },
+    methods: ["GET", "POST", "PATCH", "PUT", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
 
@@ -70,14 +93,18 @@ const ALLOWED_INTERVALS = [
 ];
 
 // ==================================================
-// HELPERS
+// GENERAL HELPERS
 // ==================================================
 
 const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
 const createToken = (user) =>
-  jwt.sign({ id: user.id }, JWT_SECRET, { expiresIn: "7d" });
+  jwt.sign(
+    { id: user.id },
+    JWT_SECRET,
+    { expiresIn: "7d" }
+  );
 
 async function logActivity(userId, action, details = "") {
   await pool.query(
@@ -120,14 +147,122 @@ function getMarket(symbol) {
 }
 
 // ==================================================
+// TWELVE DATA REQUEST HELPER
+// ==================================================
+
+async function twelveDataRequest(endpoint, params = {}) {
+  if (!TWELVE_DATA_API_KEY) {
+    throw new Error(
+      "Twelve Data API key is not configured. Add TWELVE_DATA_API_KEY to your backend environment variables."
+    );
+  }
+
+  const url = new URL(
+    `https://api.twelvedata.com/${endpoint}`
+  );
+
+  Object.entries(params).forEach(([key, value]) => {
+    url.searchParams.set(key, String(value));
+  });
+
+  url.searchParams.set("apikey", TWELVE_DATA_API_KEY);
+
+  let response;
+
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+      },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (error) {
+    if (
+      error.name === "TimeoutError" ||
+      error.name === "AbortError"
+    ) {
+      throw new Error(
+        "Twelve Data request timed out. Please try again."
+      );
+    }
+
+    console.error("TWELVE DATA CONNECTION ERROR:", error.message);
+
+    throw new Error(
+      "Could not connect to Twelve Data. Check your server internet connection."
+    );
+  }
+
+  let data;
+
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error(
+      "Twelve Data returned an invalid response."
+    );
+  }
+
+  if (!response.ok) {
+    throw new Error(
+      `Twelve Data returned HTTP ${response.status}.`
+    );
+  }
+
+  const providerCode = Number(data.code);
+
+  const providerError =
+    data.status === "error" ||
+    (Number.isFinite(providerCode) && providerCode >= 400) ||
+    (
+      Boolean(data.message) &&
+      data.price == null &&
+      !Array.isArray(data.values)
+    );
+
+  if (providerError) {
+    const providerMessage =
+      data.message ||
+      data.error ||
+      "Unknown provider error.";
+
+    console.error("TWELVE DATA PROVIDER ERROR:", {
+      endpoint,
+      code: data.code || null,
+      message: providerMessage,
+    });
+
+    if (
+      providerCode === 429 ||
+      /limit|credits|api calls|frequency/i.test(providerMessage)
+    ) {
+      throw new Error(
+        "Twelve Data API usage limit reached. Please try again later."
+      );
+    }
+
+    if (
+      /apikey|api key|unauthorized|invalid key/i.test(providerMessage)
+    ) {
+      throw new Error(
+        "Twelve Data rejected the API key. Check TWELVE_DATA_API_KEY."
+      );
+    }
+
+    throw new Error(
+      `Twelve Data: ${providerMessage}`
+    );
+  }
+
+  return data;
+}
+
+// ==================================================
 // TWELVE DATA: LIVE PRICE
 // ==================================================
 
 async function getMarketPrice(symbol) {
-  if (!TWELVE_DATA_API_KEY) {
-    throw new Error("Market data API key is not configured.");
-  }
-
   const market = getMarket(symbol);
 
   if (!market) {
@@ -143,40 +278,16 @@ async function getMarketPrice(symbol) {
     return cached.price;
   }
 
-  const url = new URL("https://api.twelvedata.com/price");
-
-  url.searchParams.set("symbol", market.symbol);
-  url.searchParams.set("apikey", TWELVE_DATA_API_KEY);
-
-  const response = await fetch(url);
-  const responseText = await response.text();
-
-  let data;
-
-  try {
-    data = JSON.parse(responseText);
-  } catch {
-    throw new Error(
-      "Market data provider returned an invalid response."
-    );
-  }
-
-  if (!response.ok) {
-    throw new Error(
-      `Market data provider returned HTTP ${response.status}.`
-    );
-  }
-
-  if (data.status === "error" || data.price == null) {
-    throw new Error(
-      data.message || "Unable to retrieve this market price."
-    );
-  }
+  const data = await twelveDataRequest("price", {
+    symbol: market.symbol,
+  });
 
   const price = Number(data.price);
 
   if (!Number.isFinite(price) || price <= 0) {
-    throw new Error("Invalid market price received.");
+    throw new Error(
+      `Twelve Data returned an invalid price for ${market.symbol}.`
+    );
   }
 
   priceCache.set(market.symbol, {
@@ -188,6 +299,52 @@ async function getMarketPrice(symbol) {
 }
 
 // ==================================================
+// TWELVE DATA: CANDLE TIME CONVERSION
+// ==================================================
+
+function parseCandleTime(value) {
+  const datetime = String(value || "").trim();
+
+  if (!datetime) {
+    return null;
+  }
+
+  // Twelve Data commonly returns YYYY-MM-DD HH:mm:ss.
+  const match = datetime.match(
+    /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/
+  );
+
+  if (match) {
+    const [
+      ,
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second,
+    ] = match;
+
+    return Math.floor(
+      Date.UTC(
+        Number(year),
+        Number(month) - 1,
+        Number(day),
+        Number(hour),
+        Number(minute),
+        Number(second)
+      ) / 1000
+    );
+  }
+
+  const parsed = Date.parse(datetime);
+
+  return Number.isFinite(parsed)
+    ? Math.floor(parsed / 1000)
+    : null;
+}
+
+// ==================================================
 // TWELVE DATA: HISTORICAL CANDLESTICKS
 // ==================================================
 
@@ -196,10 +353,6 @@ async function getMarketCandles(
   interval = "1min",
   outputsize = 100
 ) {
-  if (!TWELVE_DATA_API_KEY) {
-    throw new Error("Market data API key is not configured.");
-  }
-
   const market = getMarket(symbol);
 
   if (!market) {
@@ -210,7 +363,14 @@ async function getMarketCandles(
     throw new Error("Unsupported candle interval.");
   }
 
-  const cacheKey = `${market.symbol}:${interval}:${outputsize}`;
+  const safeOutputsize = Math.min(
+    Math.max(Number(outputsize) || 100, 10),
+    500
+  );
+
+  const cacheKey =
+    `${market.symbol}:${interval}:${safeOutputsize}`;
+
   const cached = candleCache.get(cacheKey);
 
   if (
@@ -220,46 +380,28 @@ async function getMarketCandles(
     return cached.candles;
   }
 
-  const url = new URL(
-    "https://api.twelvedata.com/time_series"
-  );
+  const data = await twelveDataRequest("time_series", {
+    symbol: market.symbol,
+    interval,
+    outputsize: safeOutputsize,
+    timezone: "UTC",
+    order: "ASC",
+  });
 
-  url.searchParams.set("symbol", market.symbol);
-  url.searchParams.set("interval", interval);
-  url.searchParams.set("outputsize", String(outputsize));
-  url.searchParams.set("timezone", "UTC");
-  url.searchParams.set("order", "ASC");
-  url.searchParams.set("apikey", TWELVE_DATA_API_KEY);
+  if (!Array.isArray(data.values)) {
+    console.error(
+      "INVALID CANDLE RESPONSE:",
+      JSON.stringify(data).slice(0, 1000)
+    );
 
-  const response = await fetch(url);
-
-  if (!response.ok) {
-    throw new Error("Market data provider is unavailable.");
-  }
-
-  const data = await response.json();
-
-  if (data.status === "error" || !Array.isArray(data.values)) {
     throw new Error(
-      data.message || "Unable to retrieve historical candle data."
+      "Twelve Data did not return historical candle data for this market and interval."
     );
   }
 
   const candles = data.values
     .map((item) => {
-      const datetime = String(item.datetime);
-
-      const normalizedDate = datetime.includes("T")
-        ? datetime
-        : datetime.replace(" ", "T");
-
-      const time = Math.floor(
-        Date.parse(
-          normalizedDate.endsWith("Z")
-            ? normalizedDate
-            : `${normalizedDate}Z`
-        ) / 1000
-      );
+      const time = parseCandleTime(item.datetime);
 
       const open = Number(item.open);
       const high = Number(item.high);
@@ -267,12 +409,15 @@ async function getMarketCandles(
       const close = Number(item.close);
 
       if (
-        !Number.isFinite(time) ||
+        time === null ||
         !Number.isFinite(open) ||
         !Number.isFinite(high) ||
         !Number.isFinite(low) ||
         !Number.isFinite(close) ||
-        Math.min(open, high, low, close) <= 0 ||
+        open <= 0 ||
+        high <= 0 ||
+        low <= 0 ||
+        close <= 0 ||
         high < Math.max(open, close, low) ||
         low > Math.min(open, close, high)
       ) {
@@ -291,15 +436,24 @@ async function getMarketCandles(
     .sort((a, b) => a.time - b.time);
 
   if (!candles.length) {
-    throw new Error("No valid candle data was returned.");
+    throw new Error(
+      "No valid historical candles were returned by Twelve Data."
+    );
   }
 
+  // Lightweight Charts needs unique, ascending timestamps.
+  const uniqueCandles = candles.filter(
+    (candle, index, array) =>
+      index === 0 ||
+      candle.time !== array[index - 1].time
+  );
+
   candleCache.set(cacheKey, {
-    candles,
+    candles: uniqueCandles,
     timestamp: Date.now(),
   });
 
-  return candles;
+  return uniqueCandles;
 }
 
 // ==================================================
@@ -435,7 +589,7 @@ async function initializeDatabase() {
   `);
 
   await pool.query(`
-    CREATE UNIQUE INDEX IF NOT EXISTS users_email_unique_idx
+    CREATE UNIQUE INDEX IF NOT EXISTS users_email_lower_idx
     ON users (LOWER(email))
     WHERE email IS NOT NULL;
   `);
@@ -445,12 +599,14 @@ async function initializeDatabase() {
     SELECT u.id, 10000, 'USD'
     FROM users u
     WHERE NOT EXISTS (
-      SELECT 1 FROM wallets w WHERE w.user_id = u.id
+      SELECT 1
+      FROM wallets w
+      WHERE w.user_id = u.id
     );
   `);
 
-  // Existing users without an access record retain initial access.
-  // Existing locked/active records are not overwritten.
+  // Existing accounts without a simulator access record
+  // retain their previous access.
   await pool.query(`
     INSERT INTO simulator_access (user_id, status)
     SELECT id, 'active'
@@ -476,16 +632,21 @@ const requireAuth = asyncHandler(async (req, res, next) => {
     });
   }
 
+  const token = header.slice(7).trim();
+
+  if (!token) {
+    return res.status(401).json({
+      message: "Authentication required.",
+    });
+  }
+
   let decoded;
 
   try {
-    decoded = jwt.verify(
-      header.split(" ")[1],
-      JWT_SECRET
-    );
+    decoded = jwt.verify(token, JWT_SECRET);
   } catch {
     return res.status(401).json({
-      message: "Invalid or expired session.",
+      message: "Invalid or expired session. Please log in again.",
     });
   }
 
@@ -511,6 +672,7 @@ const requireAuth = asyncHandler(async (req, res, next) => {
   }
 
   req.user = user;
+
   next();
 });
 
@@ -530,7 +692,6 @@ const requireAdmin = (req, res, next) => {
 
 const requireSimulatorAccess = asyncHandler(
   async (req, res, next) => {
-    // Administrators always have simulator access.
     if (req.user.role === "admin") {
       return next();
     }
@@ -547,7 +708,8 @@ const requireSimulatorAccess = asyncHandler(
       result.rows[0].status !== "active"
     ) {
       return res.status(403).json({
-        message: "Your simulator access is locked. Please contact an administrator.",
+        message:
+          "Your simulator access is locked. Please contact an administrator.",
         status: "locked",
       });
     }
@@ -578,6 +740,7 @@ app.get(
       database: "connected",
       marketDataConfigured: Boolean(TWELVE_DATA_API_KEY),
       mode: "paper-trading",
+      realMoneyTrading: false,
     });
   })
 );
@@ -614,9 +777,7 @@ app.post(
       });
     }
 
-    const normalizedEmail = String(email)
-      .trim()
-      .toLowerCase();
+    const normalizedEmail = String(email).trim().toLowerCase();
 
     const existing = await pool.query(
       "SELECT id FROM users WHERE LOWER(email) = $1",
@@ -629,10 +790,7 @@ app.post(
       });
     }
 
-    const passwordHash = await bcrypt.hash(
-      password,
-      12
-    );
+    const passwordHash = await bcrypt.hash(password, 12);
 
     const client = await pool.connect();
 
@@ -654,24 +812,19 @@ app.post(
       const user = result.rows[0];
 
       await client.query(
-        `INSERT INTO wallets
-         (user_id, balance, currency)
+        `INSERT INTO wallets (user_id, balance, currency)
          VALUES ($1, 10000, 'USD')`,
         [user.id]
       );
 
-      // NEW USERS START LOCKED.
-      // An administrator must activate simulator access.
       await client.query(
-        `INSERT INTO simulator_access
-         (user_id, status)
+        `INSERT INTO simulator_access (user_id, status)
          VALUES ($1, 'locked')`,
         [user.id]
       );
 
       await client.query(
-        `INSERT INTO activity_logs
-         (user_id, action, details)
+        `INSERT INTO activity_logs (user_id, action, details)
          VALUES ($1, $2, $3)`,
         [
           user.id,
@@ -683,7 +836,8 @@ app.post(
       await client.query("COMMIT");
 
       res.status(201).json({
-        message: "Account created successfully. Simulator access is awaiting administrator approval.",
+        message:
+          "Account created successfully. Simulator access is awaiting administrator approval.",
         token: createToken(user),
         user: safeUser(user),
         simulatorAccess: "locked",
@@ -774,11 +928,15 @@ app.post(
   })
 );
 
-app.get("/api/auth/me", requireAuth, (req, res) => {
-  res.json({
-    user: safeUser(req.user),
-  });
-});
+app.get(
+  "/api/auth/me",
+  requireAuth,
+  (req, res) => {
+    res.json({
+      user: safeUser(req.user),
+    });
+  }
+);
 
 app.post(
   "/api/auth/logout",
@@ -826,10 +984,7 @@ app.patch(
        SET full_name = $1
        WHERE id = $2
        RETURNING id, full_name, email, role, status, created_at`,
-      [
-        String(fullName).trim(),
-        req.user.id,
-      ]
+      [String(fullName).trim(), req.user.id]
     );
 
     await logActivity(
@@ -869,13 +1024,13 @@ app.get(
     res.json({
       wallet: result.rows[0],
       mode: "virtual-funds",
+      realMoneyTrading: false,
     });
   })
 );
 
 // ==================================================
-// MARKET ROUTES
-// ALL REQUIRE AUTHENTICATION AND ACTIVE ACCESS
+// MARKET LIST
 // ==================================================
 
 app.get(
@@ -886,16 +1041,20 @@ app.get(
     const results = await Promise.all(
       MARKETS.map(async (market) => {
         try {
-          const price = await getMarketPrice(
-            market.symbol
-          );
+          const price = await getMarketPrice(market.symbol);
 
           return {
             ...market,
             price,
             available: true,
+            message: null,
           };
         } catch (error) {
+          console.error(
+            `MARKET PRICE ERROR (${market.symbol}):`,
+            error.message
+          );
+
           return {
             ...market,
             price: null,
@@ -906,14 +1065,25 @@ app.get(
       })
     );
 
+    const availableMarkets = results.filter(
+      (market) => market.available
+    ).length;
+
     res.json({
       markets: results,
       provider: "Twelve Data",
+      availableMarkets,
+      totalMarkets: results.length,
+      providerConfigured: Boolean(TWELVE_DATA_API_KEY),
       mode: "live-market-data-paper-trading",
       timestamp: new Date().toISOString(),
     });
   })
 );
+
+// ==================================================
+// SINGLE MARKET PRICE
+// ==================================================
 
 app.get(
   "/api/markets/price",
@@ -931,9 +1101,7 @@ app.get(
       });
     }
 
-    const price = await getMarketPrice(
-      market.symbol
-    );
+    const price = await getMarketPrice(market.symbol);
 
     res.json({
       symbol: market.symbol,
@@ -941,6 +1109,7 @@ app.get(
       price,
       timestamp: new Date().toISOString(),
       provider: "Twelve Data",
+      mode: "live-market-data-paper-trading",
     });
   })
 );
@@ -1063,9 +1232,7 @@ app.post(
         });
       }
 
-      const balance = Number(
-        walletResult.rows[0].balance
-      );
+      const balance = Number(walletResult.rows[0].balance);
 
       if (amount > balance) {
         await client.query("ROLLBACK");
@@ -1075,9 +1242,7 @@ app.post(
         });
       }
 
-      const newBalance = roundMoney(
-        balance - amount
-      );
+      const newBalance = roundMoney(balance - amount);
 
       await client.query(
         `UPDATE wallets
@@ -1129,6 +1294,7 @@ app.post(
         position: positionResult.rows[0],
         walletBalance: newBalance,
         mode: "virtual-funds",
+        realMoneyTrading: false,
       });
     } catch (error) {
       await client.query("ROLLBACK");
@@ -1177,7 +1343,12 @@ app.get(
             profit_loss: profitLoss,
             price_available: true,
           };
-        } catch {
+        } catch (error) {
+          console.error(
+            "POSITION PRICE ERROR:",
+            error.message
+          );
+
           return {
             ...position,
             current_price: null,
@@ -1246,9 +1417,7 @@ app.post(
         });
       }
 
-      const exitPrice = await getMarketPrice(
-        position.symbol
-      );
+      const exitPrice = await getMarketPrice(position.symbol);
 
       const stake = Number(position.stake);
 
@@ -1368,6 +1537,7 @@ app.get(
 
     res.json({
       history: result.rows,
+      mode: "virtual-funds",
     });
   })
 );
@@ -1427,13 +1597,9 @@ app.get(
     res.json({
       totalUsers: Number(users.rows[0].total),
       totalWallets: Number(wallets.rows[0].total),
-      totalTransactions: Number(
-        transactions.rows[0].total
-      ),
+      totalTransactions: Number(transactions.rows[0].total),
       activeUsers: Number(activeUsers.rows[0].total),
-      openPositions: Number(
-        openPositions.rows[0].total
-      ),
+      openPositions: Number(openPositions.rows[0].total),
     });
   })
 );
@@ -1557,7 +1723,6 @@ app.get(
 // SIMULATOR ACCESS
 // ==================================================
 
-// Get the current user's simulator access.
 app.get(
   "/api/subscription",
   requireAuth,
@@ -1577,19 +1742,24 @@ app.get(
       [req.user.id]
     );
 
+    const status = result.rows[0]?.status || "locked";
+
     res.json({
-      status: result.rows[0]?.status || "locked",
+      status,
       updatedAt: result.rows[0]?.updated_at || null,
       mode: "paper-trading",
       message:
-        result.rows[0]?.status === "active"
+        status === "active"
           ? "Your simulator access is active."
           : "Your simulator access is awaiting administrator approval.",
     });
   })
 );
 
-// Admin: list simulator access records.
+// ==================================================
+// ADMIN: LIST SIMULATOR ACCESS
+// ==================================================
+
 app.get(
   "/api/admin/subscriptions",
   requireAuth,
@@ -1617,7 +1787,10 @@ app.get(
   })
 );
 
-// Admin: activate or lock simulator access.
+// ==================================================
+// ADMIN: ACTIVATE OR LOCK SIMULATOR ACCESS
+// ==================================================
+
 app.patch(
   "/api/admin/subscriptions/:id",
   requireAuth,
@@ -1700,17 +1873,29 @@ app.use((req, res) => {
 app.use((error, req, res, next) => {
   console.error("SERVER ERROR:", error);
 
-  const message = error.message || "Unexpected server error.";
+  if (res.headersSent) {
+    return next(error);
+  }
 
-  if (
-    message.includes("Market data") ||
-    message.includes("market price") ||
-    message.includes("market symbol") ||
-    message.includes("Twelve Data") ||
-    message.includes("candle") ||
-    message.includes("interval")
-  ) {
-    return res.status(503).json({ message });
+  const message =
+    error.message || "Unexpected server error.";
+
+  const isMarketError =
+    /Twelve Data|market data|market price|market symbol|candle|interval|provider/i.test(
+      message
+    );
+
+  if (isMarketError) {
+    return res.status(503).json({
+      message,
+      provider: "Twelve Data",
+    });
+  }
+
+  if (message.includes("CORS")) {
+    return res.status(403).json({
+      message: "Frontend origin is not allowed.",
+    });
   }
 
   res.status(500).json({
@@ -1743,6 +1928,7 @@ async function startServer() {
       console.log("Admin simulator access management enabled");
       console.log("Real-money trading disabled");
       console.log("Price cache duration: 60 seconds");
+      console.log("Candle cache duration: 30 seconds");
       console.log("--------------------------------");
     });
   } catch (error) {
