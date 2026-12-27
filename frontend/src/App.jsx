@@ -2333,7 +2333,7 @@ function Root() {
 // COINPULSE APP
 // ==================================================
 
-export function CoinPulseApp() {
+function CoinPulseApp() {
   return (
     <BrowserRouter>
       <Root />
