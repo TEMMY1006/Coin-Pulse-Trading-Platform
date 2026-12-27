@@ -1981,3 +1981,80 @@ select {
     height: 180px;
   }
 }
+
+
+/* LIVE ACCOUNT SUBSCRIPTION */
+.subscription-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px;
+  align-items: start;
+}
+.subscription-plans {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-bottom: 22px;
+}
+.subscription-plan {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 17px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  color: var(--text);
+  background: var(--surface-2);
+  text-align: left;
+}
+.subscription-plan.selected {
+  border-color: var(--green-light);
+  box-shadow: 0 0 0 1px var(--green-light);
+}
+.subscription-plan span {
+  color: var(--muted);
+  font-weight: 700;
+}
+.subscription-plan strong {
+  font-family: "Outfit", sans-serif;
+  font-size: 25px;
+}
+.subscription-plan small, .muted-text {
+  color: var(--muted);
+}
+.payment-instructions {
+  padding: 16px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(0,0,0,.12);
+}
+.payment-instructions h4 { margin-bottom: 8px; }
+.form-stack { display: flex; flex-direction: column; gap: 14px; }
+.form-field input[type="file"] {
+  width: 100%;
+  padding: 12px;
+  border: 1px dashed var(--border);
+  border-radius: 9px;
+  color: var(--text);
+  background: var(--surface-2);
+}
+.security-note {
+  margin-top: 17px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.6;
+}
+.subscription-history { margin-top: 20px; }
+.payment-review-row { align-items: center; gap: 14px; }
+.payment-review-actions { display: flex; gap: 8px; }
+.payment-review-actions button, .payment-review-row > a {
+  padding: 9px 12px;
+  font-size: 11px;
+}
+@media (max-width: 900px) {
+  .subscription-grid { grid-template-columns: 1fr; }
+}
+@media (max-width: 560px) {
+  .subscription-plans { grid-template-columns: 1fr; }
+  .payment-review-row { align-items: flex-start; flex-direction: column; }
+}

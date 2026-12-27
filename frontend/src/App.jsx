@@ -44,12 +44,6 @@ import {
   CandlestickSeries
 } from "lightweight-charts";
 
-import {
-  AccessGate,
-  AccessAdmin,
-  AccessPending
-} from "./Subscription";
-
 import "./index.css";
 
 // ==================================================
@@ -92,6 +86,10 @@ const getUserName = (user) =>
   user?.name ||
   "CoinPulse User";
 
+// ==================================================
+// API REQUEST FUNCTION
+// ==================================================
+
 async function apiRequest(endpoint, options = {}) {
   const token = sessionStorage.getItem(TOKEN_KEY);
 
@@ -99,15 +97,34 @@ async function apiRequest(endpoint, options = {}) {
     ...options,
     headers: {
       "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      ...(token
+        ? { Authorization: `Bearer ${token}` }
+        : {}),
       ...options.headers
     }
   });
 
   const data = await response.json().catch(() => ({}));
 
+  if (response.status === 401) {
+    sessionStorage.removeItem(TOKEN_KEY);
+
+    window.dispatchEvent(
+      new Event("coinpulse:session-expired")
+    );
+
+    throw new Error(
+      data.message ||
+      "Your session has expired. Please log in again."
+    );
+  }
+
   if (!response.ok) {
-    throw new Error(data.message || data.error || "Request failed");
+    throw new Error(
+      data.message ||
+      data.error ||
+      `Request failed (${response.status})`
+    );
   }
 
   return data;
@@ -115,6 +132,78 @@ async function apiRequest(endpoint, options = {}) {
 
 function getPayload(data, key) {
   return data?.[key] ?? data?.data?.[key] ?? data?.data ?? data;
+}
+
+// ==================================================
+// CANDLESTICK HELPERS
+// ==================================================
+
+function normalizeCandleTime(value) {
+  if (typeof value === "number") {
+    return value > 1000000000000
+      ? Math.floor(value / 1000)
+      : Math.floor(value);
+  }
+
+  if (typeof value === "string") {
+    const numeric = Number(value);
+
+    if (value.trim() !== "" && Number.isFinite(numeric)) {
+      return numeric > 1000000000000
+        ? Math.floor(numeric / 1000)
+        : Math.floor(numeric);
+    }
+
+    const parsed = Date.parse(
+      value.includes("T")
+        ? value
+        : value.replace(" ", "T") + "Z"
+    );
+
+    if (Number.isFinite(parsed)) {
+      return Math.floor(parsed / 1000);
+    }
+  }
+
+  return NaN;
+}
+
+function normalizeCandles(items) {
+  if (!Array.isArray(items)) return [];
+
+  const byTime = new Map();
+
+  items.forEach((item) => {
+    const time = normalizeCandleTime(
+      item.time ??
+      item.timestamp ??
+      item.datetime ??
+      item.date
+    );
+
+    const candle = {
+      time,
+      open: Number(item.open),
+      high: Number(item.high),
+      low: Number(item.low),
+      close: Number(item.close)
+    };
+
+    const valid =
+      Number.isFinite(candle.time) &&
+      Number.isFinite(candle.open) &&
+      Number.isFinite(candle.high) &&
+      Number.isFinite(candle.low) &&
+      Number.isFinite(candle.close);
+
+    if (valid) {
+      byTime.set(candle.time, candle);
+    }
+  });
+
+  return Array.from(byTime.values()).sort(
+    (a, b) => a.time - b.time
+  );
 }
 
 // ==================================================
@@ -172,6 +261,7 @@ function AuthPage({ onAuthenticated }) {
 
   useEffect(() => {
     setMode(location.pathname === "/register" ? "register" : "login");
+    setError("");
   }, [location.pathname]);
 
   function changeMode(nextMode) {
@@ -187,21 +277,20 @@ function AuthPage({ onAuthenticated }) {
     setError("");
 
     try {
-      const isRegistering = mode === "register";
+      const endpoint =
+        mode === "register" ? "/auth/register" : "/auth/login";
 
-      const endpoint = isRegistering
-        ? "/auth/register"
-        : "/auth/login";
-
-      const payload = isRegistering
-        ? {
-            full_name: fullName.trim(),
-            fullName: fullName.trim(),
-            name: fullName.trim(),
-            email,
-            password
-          }
-        : { email, password };
+      const payload =
+        mode === "register"
+          ? {
+              full_name: fullName.trim(),
+              email: email.trim().toLowerCase(),
+              password
+            }
+          : {
+              email: email.trim().toLowerCase(),
+              password
+            };
 
       const result = await apiRequest(endpoint, {
         method: "POST",
@@ -214,35 +303,16 @@ function AuthPage({ onAuthenticated }) {
         result.data?.token;
 
       if (!token) {
-        throw new Error("The server did not return a login token.");
+        throw new Error(
+          "The server did not return a login token."
+        );
       }
 
       sessionStorage.setItem(TOKEN_KEY, token);
 
       await onAuthenticated();
 
-      if (isRegistering) {
-        // Every newly registered account goes to approval.
-        navigate("/access-pending", { replace: true });
-      } else {
-        // Existing users are checked before entering the website.
-        const access = await apiRequest("/subscription");
-
-        const currentUser =
-          result.user ||
-          result.data?.user ||
-          result.data ||
-          {};
-
-        if (
-          currentUser.role === "admin" ||
-          access?.status === "active"
-        ) {
-          navigate("/dashboard", { replace: true });
-        } else {
-          navigate("/access-pending", { replace: true });
-        }
-      }
+      navigate("/dashboard", { replace: true });
     } catch (err) {
       setError(err.message);
     } finally {
@@ -271,8 +341,8 @@ function AuthPage({ onAuthenticated }) {
 
           <p>
             {mode === "register"
-              ? "Create an account to request access to the paper-trading simulator."
-              : "Sign in to check your CoinPulse account access."}
+              ? "Create an account to explore the paper-trading simulator."
+              : "Sign in to continue to your dashboard."}
           </p>
         </div>
 
@@ -315,7 +385,10 @@ function AuthPage({ onAuthenticated }) {
 
           {error && <div className="error-message">{error}</div>}
 
-          <button className="primary-button auth-submit" disabled={loading}>
+          <button
+            className="primary-button auth-submit"
+            disabled={loading}
+          >
             {loading
               ? "Please wait..."
               : mode === "register"
@@ -473,6 +546,7 @@ function Topbar({ user, onMenu, accountMode, setAccountMode }) {
             aria-label="Choose account view"
           >
             <option value="demo">Demo Account</option>
+            <option value="live">Live Account</option>
             <option value="market">Live Market View</option>
           </select>
 
@@ -508,18 +582,20 @@ function AccountNotice({ accountMode }) {
 
       <div>
         <strong>
-          {accountMode === "demo" ? "Demo Account" : "Live Market View"}
+          {accountMode === "demo" ? "Demo Account" : accountMode === "live" ? "Live Account" : "Live Market View"}
         </strong>
 
         <p>
           {accountMode === "demo"
             ? "Practice with virtual funds. No real money is involved."
-            : "Market information only. Trading controls are disabled."}
+            : accountMode === "live"
+              ? "Subscription access is active. Real-money execution must be connected and tested before trading is enabled."
+              : "Market information only. Trading controls are disabled."}
         </p>
       </div>
 
       <span className="account-status">
-        {accountMode === "demo" ? "VIRTUAL FUNDS" : "READ ONLY"}
+        {accountMode === "demo" ? "VIRTUAL FUNDS" : accountMode === "live" ? "SUBSCRIBED" : "READ ONLY"}
       </span>
     </div>
   );
@@ -768,26 +844,16 @@ function CandlestickMarketChart({
   useEffect(() => {
     if (!seriesRef.current) return;
 
-    const formattedCandles = candles
-      .map((candle) => ({
-        time: Number(candle.time),
-        open: Number(candle.open),
-        high: Number(candle.high),
-        low: Number(candle.low),
-        close: Number(candle.close)
-      }))
-      .filter((candle) =>
-        Number.isFinite(candle.time) &&
-        Number.isFinite(candle.open) &&
-        Number.isFinite(candle.high) &&
-        Number.isFinite(candle.low) &&
-        Number.isFinite(candle.close)
-      )
-      .sort((a, b) => a.time - b.time);
+    try {
+      const formattedCandles = normalizeCandles(candles);
 
-    if (formattedCandles.length) {
       seriesRef.current.setData(formattedCandles);
-      chartRef.current?.timeScale().fitContent();
+
+      if (formattedCandles.length) {
+        chartRef.current?.timeScale().fitContent();
+      }
+    } catch (err) {
+      console.error("Chart rendering error:", err);
     }
   }, [candles]);
 
@@ -862,8 +928,13 @@ function Trading({ accountMode, onWalletUpdated }) {
 
   async function loadMarkets() {
     const result = await apiRequest("/markets");
-    const items = result.markets || result.data?.markets || [];
-    setMarketData(items);
+
+    const items =
+      result.markets ||
+      result.data?.markets ||
+      [];
+
+    setMarketData(Array.isArray(items) ? items : []);
   }
 
   async function loadPositions() {
@@ -896,9 +967,9 @@ function Trading({ accountMode, onWalletUpdated }) {
   useEffect(() => {
     refreshData();
 
-    const interval = setInterval(refreshData, 15000);
+    const timer = setInterval(refreshData, 15000);
 
-    return () => clearInterval(interval);
+    return () => clearInterval(timer);
   }, []);
 
   useEffect(() => {
@@ -920,6 +991,8 @@ function Trading({ accountMode, onWalletUpdated }) {
         const candleData =
           result.candles ||
           result.data?.candles ||
+          result.values ||
+          result.data?.values ||
           [];
 
         setCandles(
@@ -1263,30 +1336,42 @@ function MarketsPage() {
   const [error, setError] = useState("");
 
   useEffect(() => {
+    let cancelled = false;
+
     async function loadMarkets() {
       try {
         const result = await apiRequest("/markets");
 
-        setMarketData(result.markets || result.data?.markets || []);
+        if (cancelled) return;
+
+        const items =
+          result.markets ||
+          result.data?.markets ||
+          [];
+
+        setMarketData(Array.isArray(items) ? items : []);
         setError("");
       } catch (err) {
-        setError(err.message);
+        if (!cancelled) setError(err.message);
       } finally {
-        setLoading(false);
+        if (!cancelled) setLoading(false);
       }
     }
 
     loadMarkets();
 
-    const interval = setInterval(loadMarkets, 15000);
+    const timer = setInterval(loadMarkets, 15000);
 
-    return () => clearInterval(interval);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, []);
 
   const filteredMarkets = useMemo(
     () =>
       marketData.filter((market) =>
-        `${market.name} ${market.symbol}`
+        `${market.name || ""} ${market.symbol || ""}`
           .toLowerCase()
           .includes(query.toLowerCase())
       ),
@@ -1345,7 +1430,7 @@ function MarketsPage() {
               <div className="market-table-row" key={market.symbol}>
                 <div className="market-coin">
                   <span className="coin-placeholder">
-                    {market.symbol.slice(0, 1)}
+                    {market.symbol?.slice(0, 1) || "?"}
                   </span>
 
                   <div>
@@ -1372,6 +1457,166 @@ function MarketsPage() {
           </div>
         )}
       </section>
+    </>
+  );
+}
+
+// ==================================================
+// LIVE ACCOUNT SUBSCRIPTION
+// ==================================================
+
+function SubscriptionPage({ onSubscriptionUpdated }) {
+  const [plan, setPlan] = useState("monthly");
+  const [file, setFile] = useState(null);
+  const [status, setStatus] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+
+  async function loadStatus() {
+    try {
+      const result = await apiRequest("/subscription/status");
+      setStatus(result);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => { loadStatus(); }, []);
+
+  async function submitReceipt(event) {
+    event.preventDefault();
+    if (!file) {
+      setError("Please choose your payment receipt.");
+      return;
+    }
+    if (!["image/jpeg", "image/png", "image/webp", "application/pdf"].includes(file.type)) {
+      setError("Upload a JPG, PNG, WEBP, or PDF receipt.");
+      return;
+    }
+    if (file.size > 4 * 1024 * 1024) {
+      setError("Receipt must be 4 MB or smaller.");
+      return;
+    }
+
+    setSubmitting(true);
+    setError("");
+    setMessage("");
+    try {
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result).split(",")[1]);
+        reader.onerror = () => reject(new Error("Could not read the receipt."));
+        reader.readAsDataURL(file);
+      });
+      const result = await apiRequest("/subscription/receipt", {
+        method: "POST",
+        body: JSON.stringify({
+          plan,
+          fileName: file.name,
+          mimeType: file.type,
+          fileBase64: base64
+        })
+      });
+      setMessage(result.message || "Receipt submitted for verification.");
+      setFile(null);
+      event.target.reset();
+      await loadStatus();
+      onSubscriptionUpdated?.();
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  if (loading) return <Loading />;
+
+  const active = status?.subscription?.active;
+  const pending = status?.latestPayment?.status === "pending";
+
+  return (
+    <>
+      <PageTitle
+        title="Live Account"
+        description="Subscribe to request access to the live account."
+      />
+
+      {active && (
+        <div className="success-message">
+          Live-account subscription active until{" "}
+          {new Date(status.subscription.expiresAt).toLocaleDateString()}.
+        </div>
+      )}
+      {pending && (
+        <div className="account-notice">
+          <div className="account-notice-icon"><Clock3 size={18} /></div>
+          <div>
+            <strong>Payment under review</strong>
+            <p>Your receipt has been received. Live access stays locked until payment is verified.</p>
+          </div>
+          <span className="account-status">PENDING</span>
+        </div>
+      )}
+
+      <div className="subscription-grid">
+        <section className="panel">
+          <div className="panel-heading">
+            <div><h3>Choose a subscription</h3><p>Access renews when a new payment is verified.</p></div>
+            <ShieldCheck size={20} />
+          </div>
+          <div className="subscription-plans">
+            <button type="button" className={`subscription-plan ${plan === "monthly" ? "selected" : ""}`} onClick={() => setPlan("monthly")}>
+              <span>Monthly</span><strong>₦1,000</strong><small>One calendar month of access</small>
+            </button>
+            <button type="button" className={`subscription-plan ${plan === "yearly" ? "selected" : ""}`} onClick={() => setPlan("yearly")}>
+              <span>Yearly</span><strong>₦10,000</strong><small>One calendar year of access</small>
+            </button>
+          </div>
+          <div className="payment-instructions">
+            <h4>Transfer subscription payment</h4>
+            <div className="overview-row"><span>Bank</span><strong>Moniepoint</strong></div>
+            <div className="overview-row"><span>Account number</span><strong>9158683403</strong></div>
+            <div className="overview-row"><span>Account name</span><strong>SOLOMON OYEDOKUN</strong></div>
+            <div className="overview-row"><span>Amount</span><strong>{plan === "monthly" ? "₦1,000" : "₦10,000"}</strong></div>
+          </div>
+        </section>
+
+        <section className="panel">
+          <div className="panel-heading">
+            <div><h3>Upload payment receipt</h3><p>Accepted formats: JPG, PNG, WEBP, PDF · Max 4 MB</p></div>
+            <CreditCard size={20} />
+          </div>
+          <form onSubmit={submitReceipt} className="form-stack">
+            <label className="form-field">
+              Payment receipt
+              <input type="file" accept="image/jpeg,image/png,image/webp,application/pdf" onChange={(e) => setFile(e.target.files?.[0] || null)} required />
+            </label>
+            {file && <small className="muted-text">{file.name} · {(file.size / 1024).toFixed(0)} KB</small>}
+            {error && <div className="error-message">{error}</div>}
+            {message && <div className="success-message">{message}</div>}
+            <button className="primary-button" disabled={submitting || pending}>
+              {submitting ? "Submitting..." : pending ? "Receipt under review" : "Submit receipt"}
+            </button>
+          </form>
+          <p className="security-note">
+            A receipt image alone cannot prove funds were received. For your protection, a reviewer must match the transfer against the Moniepoint transaction record before access is activated. Do not upload card PINs, passwords, or OTPs.
+          </p>
+        </section>
+      </div>
+
+      {status?.latestPayment && (
+        <section className="panel subscription-history">
+          <h3>Latest payment request</h3>
+          <div className="overview-row"><span>Plan</span><strong>{status.latestPayment.plan === "yearly" ? "Yearly" : "Monthly"}</strong></div>
+          <div className="overview-row"><span>Status</span><strong>{status.latestPayment.status}</strong></div>
+          <div className="overview-row"><span>Submitted</span><strong>{new Date(status.latestPayment.created_at).toLocaleString()}</strong></div>
+          {status.latestPayment.review_note && <p>{status.latestPayment.review_note}</p>}
+        </section>
+      )}
     </>
   );
 }
@@ -1473,14 +1718,15 @@ function Profile({ user, onUserUpdated }) {
       const result = await apiRequest("/users/profile", {
         method: "PATCH",
         body: JSON.stringify({
-          full_name: fullName.trim(),
-          fullName: fullName.trim(),
-          name: fullName.trim()
+          full_name: fullName.trim()
         })
       });
 
       const updatedUser =
-        result.user || result.data?.user || result.data || result;
+        result.user ||
+        result.data?.user ||
+        result.data ||
+        result;
 
       onUserUpdated(updatedUser);
       setMessage("Profile updated successfully.");
@@ -1546,6 +1792,7 @@ function AdminPage() {
   const [dashboard, setDashboard] = useState(null);
   const [users, setUsers] = useState([]);
   const [activity, setActivity] = useState([]);
+  const [paymentRequests, setPaymentRequests] = useState([]);
 
   const [tab, setTab] = useState("overview");
   const [error, setError] = useState("");
@@ -1555,33 +1802,38 @@ function AdminPage() {
       const [
         dashboardResult,
         usersResult,
-        activityResult
+        activityResult,
+        paymentResult
       ] = await Promise.all([
         apiRequest("/admin/dashboard"),
         apiRequest("/admin/users"),
-        apiRequest("/admin/activity")
+        apiRequest("/admin/activity"),
+        apiRequest("/admin/subscription-payments")
       ]);
 
       setDashboard(
         getPayload(dashboardResult, "dashboard")
       );
 
-      setUsers(
+      const userItems =
         usersResult.users ||
         usersResult.data?.users ||
         usersResult.data ||
-        []
-      );
+        [];
 
-      setActivity(
+      setUsers(Array.isArray(userItems) ? userItems : []);
+
+      const activityItems =
         activityResult.activities ||
         activityResult.activity ||
         activityResult.logs ||
         activityResult.data?.activities ||
         activityResult.data?.activity ||
         activityResult.data ||
-        []
-      );
+        [];
+
+      setActivity(Array.isArray(activityItems) ? activityItems : []);
+      setPaymentRequests(paymentResult.payments || []);
 
       setError("");
     } catch (err) {
@@ -1608,6 +1860,18 @@ function AdminPage() {
     }
   }
 
+  async function reviewPayment(paymentId, decision) {
+    try {
+      await apiRequest(`/admin/subscription-payments/${paymentId}`, {
+        method: "PATCH",
+        body: JSON.stringify({ decision })
+      });
+      await loadAdmin();
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
   return (
     <>
       <PageTitle
@@ -1618,15 +1882,13 @@ function AdminPage() {
       {error && <div className="error-message">{error}</div>}
 
       <div className="admin-tabs">
-        {["overview", "users", "activity", "access"].map((item) => (
+        {["overview", "users", "payments", "activity"].map((item) => (
           <button
             key={item}
             className={tab === item ? "active" : ""}
             onClick={() => setTab(item)}
           >
-            {item === "access"
-              ? "Simulator Access"
-              : item.charAt(0).toUpperCase() + item.slice(1)}
+            {item.charAt(0).toUpperCase() + item.slice(1)}
           </button>
         ))}
       </div>
@@ -1694,6 +1956,34 @@ function AdminPage() {
         </section>
       )}
 
+      {tab === "payments" && (
+        <section className="panel">
+          <div className="panel-heading">
+            <div><h3>Subscription payment receipts</h3><p>Match each transfer against the actual bank transaction before approving.</p></div>
+            <CreditCard size={20} />
+          </div>
+          <div className="admin-table">
+            {paymentRequests.map((payment) => (
+              <div className="admin-user-row payment-review-row" key={payment.id}>
+                <div>
+                  <strong>{payment.full_name} · {payment.plan === "yearly" ? "₦10,000 yearly" : "₦1,000 monthly"}</strong>
+                  <small>{payment.email} · {new Date(payment.created_at).toLocaleString()} · {payment.status}</small>
+                  <small>Receipt: {payment.file_name}</small>
+                </div>
+                <a className="secondary-button" href={`data:${payment.mime_type};base64,${payment.file_base64}`} target="_blank" rel="noreferrer">View receipt</a>
+                {payment.status === "pending" && (
+                  <div className="payment-review-actions">
+                    <button className="primary-button" onClick={() => reviewPayment(payment.id, "approve")}>Approve</button>
+                    <button className="secondary-button" onClick={() => reviewPayment(payment.id, "reject")}>Reject</button>
+                  </div>
+                )}
+              </div>
+            ))}
+            {!paymentRequests.length && <div className="empty-state">No subscription receipts submitted.</div>}
+          </div>
+        </section>
+      )}
+
       {tab === "activity" && (
         <section className="panel">
           <h3>Recent Admin Activity</h3>
@@ -1715,10 +2005,6 @@ function AdminPage() {
           )}
         </section>
       )}
-
-      {tab === "access" && (
-        <AccessAdmin api={apiRequest} />
-      )}
     </>
   );
 }
@@ -1737,6 +2023,23 @@ function AppShell({
 }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const [accountMode, setAccountMode] = useState("demo");
+  const navigate = useNavigate();
+  const [subscription, setSubscription] = useState(null);
+
+  useEffect(() => {
+    apiRequest("/subscription/status")
+      .then((result) => setSubscription(result.subscription || null))
+      .catch(() => setSubscription(null));
+  }, []);
+
+  function changeAccountMode(nextMode) {
+    if (nextMode === "live" && !subscription?.active) {
+      setAccountMode("demo");
+      navigate("/subscription");
+      return;
+    }
+    setAccountMode(nextMode);
+  }
 
   return (
     <div className="app-layout">
@@ -1752,7 +2055,7 @@ function AppShell({
           user={user}
           onMenu={() => setMobileOpen(true)}
           accountMode={accountMode}
-          setAccountMode={setAccountMode}
+          setAccountMode={changeAccountMode}
         />
 
         <main className="page-content">
@@ -1777,6 +2080,13 @@ function AppShell({
                   onWalletUpdated={onWalletUpdated}
                 />
               }
+            />
+
+            <Route
+              path="/subscription"
+              element={<SubscriptionPage onSubscriptionUpdated={() =>
+                apiRequest("/subscription/status").then((result) => setSubscription(result.subscription || null)).catch(() => {})
+              } />}
             />
 
             <Route
@@ -1839,10 +2149,39 @@ function AppShell({
 // ==================================================
 
 function Root() {
+  const navigate = useNavigate();
+
   const [user, setUser] = useState(null);
   const [walletData, setWalletData] = useState(null);
   const [transactions, setTransactions] = useState([]);
   const [loading, setLoading] = useState(true);
+
+  async function refreshWalletData() {
+    const results = await Promise.allSettled([
+      apiRequest("/wallet"),
+      apiRequest("/transactions")
+    ]);
+
+    if (results[0].status === "fulfilled") {
+      setWalletData(
+        getPayload(results[0].value, "wallet")
+      );
+    }
+
+    if (results[1].status === "fulfilled") {
+      const transactionResult = results[1].value;
+
+      const items =
+        transactionResult.transactions ||
+        transactionResult.data?.transactions ||
+        transactionResult.data ||
+        [];
+
+      setTransactions(
+        Array.isArray(items) ? items : []
+      );
+    }
+  }
 
   async function loadAccount() {
     const result = await apiRequest("/auth/me");
@@ -1858,44 +2197,64 @@ function Root() {
     await refreshWalletData();
   }
 
-  async function refreshWalletData() {
-    const [
-      walletResult,
-      transactionResult
-    ] = await Promise.all([
-      apiRequest("/wallet"),
-      apiRequest("/transactions")
-    ]);
+  useEffect(() => {
+    function handleSessionExpired() {
+      sessionStorage.removeItem(TOKEN_KEY);
 
-    setWalletData(getPayload(walletResult, "wallet"));
+      setUser(null);
+      setWalletData(null);
+      setTransactions([]);
 
-    const items =
-      transactionResult.transactions ||
-      transactionResult.data?.transactions ||
-      transactionResult.data ||
-      [];
+      navigate("/login", { replace: true });
+    }
 
-    setTransactions(Array.isArray(items) ? items : []);
-  }
+    window.addEventListener(
+      "coinpulse:session-expired",
+      handleSessionExpired
+    );
+
+    return () => {
+      window.removeEventListener(
+        "coinpulse:session-expired",
+        handleSessionExpired
+      );
+    };
+  }, [navigate]);
 
   useEffect(() => {
+    let cancelled = false;
+
     async function initialize() {
-      if (!sessionStorage.getItem(TOKEN_KEY)) {
+      const token = sessionStorage.getItem(TOKEN_KEY);
+
+      if (!token) {
         setLoading(false);
         return;
       }
 
       try {
         await loadAccount();
-      } catch {
-        sessionStorage.removeItem(TOKEN_KEY);
-        setUser(null);
+      } catch (error) {
+        console.error("ACCOUNT INITIALIZATION ERROR:", error);
+
+        if (!cancelled) {
+          sessionStorage.removeItem(TOKEN_KEY);
+          setUser(null);
+          setWalletData(null);
+          setTransactions([]);
+        }
       } finally {
-        setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+        }
       }
     }
 
     initialize();
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   async function handleAuthenticated() {
@@ -1904,15 +2263,20 @@ function Root() {
 
   async function handleLogout() {
     try {
-      await apiRequest("/auth/logout", { method: "POST" });
-    } catch {
-      // Clear local session even if logout endpoint is unavailable.
+      await apiRequest("/auth/logout", {
+        method: "POST"
+      });
+    } catch (error) {
+      console.warn("Logout request:", error.message);
     }
 
     sessionStorage.removeItem(TOKEN_KEY);
+
     setUser(null);
     setWalletData(null);
     setTransactions([]);
+
+    navigate("/login", { replace: true });
   }
 
   function handleUserUpdated(updatedUser) {
@@ -1945,32 +2309,17 @@ function Root() {
       />
 
       <Route
-        path="/access-pending"
-        element={
-          user
-            ? (
-              user.role === "admin"
-                ? <Navigate to="/dashboard" replace />
-                : <AccessPending api={apiRequest} />
-            )
-            : <Navigate to="/login" replace />
-        }
-      />
-
-      <Route
         path="/*"
         element={
           user ? (
-            <AccessGate api={apiRequest} user={user}>
-              <AppShell
-                user={user}
-                onLogout={handleLogout}
-                onUserUpdated={handleUserUpdated}
-                walletData={walletData}
-                transactions={transactions}
-                onWalletUpdated={refreshWalletData}
-              />
-            </AccessGate>
+            <AppShell
+              user={user}
+              onLogout={handleLogout}
+              onUserUpdated={handleUserUpdated}
+              walletData={walletData}
+              transactions={transactions}
+              onWalletUpdated={refreshWalletData}
+            />
           ) : (
             <Navigate to="/login" replace />
           )

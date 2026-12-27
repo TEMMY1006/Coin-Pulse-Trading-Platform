@@ -67,9 +67,9 @@ export function AccessPending({ api }) {
 
         <p>
           {status === "active"
-            ? "Your account is approved. You can now enter the CoinPulse educational simulator."
+            ? "Your account is approved. You can now enter the educational simulator."
             : status === "locked"
-              ? "Your account has been created successfully, but simulator access is currently locked. An administrator must approve your account before you can continue."
+              ? "Your account is awaiting administrator approval."
               : error}
         </p>
 
@@ -123,7 +123,7 @@ export function AccessPending({ api }) {
 
         <div className="subscription-feature">
           <CheckCircle2 size={18} />
-          <span>An administrator reviews and manages access.</span>
+          <span>An administrator manages simulator access.</span>
         </div>
 
         <div className="subscription-feature">
@@ -139,9 +139,8 @@ export function AccessPending({ api }) {
         <div className="subscription-note">
           <Clock size={18} />
           <p>
-            You do not need to make a payment to request access.
-            Please contact the CoinPulse administrator if you need
-            help with your approval.
+            No payment is required to request simulator access.
+            Contact the administrator if you need approval assistance.
           </p>
         </div>
       </section>
@@ -151,7 +150,6 @@ export function AccessPending({ api }) {
 
 export function AccessGate({ api, children }) {
   const [status, setStatus] = useState("loading");
-  const [error, setError] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -163,10 +161,8 @@ export function AccessGate({ api, children }) {
         if (!active) return;
 
         setStatus(result?.status === "active" ? "active" : "locked");
-      } catch (err) {
+      } catch {
         if (!active) return;
-
-        setError(err.message || "Unable to check account access.");
         setStatus("error");
       }
     }
@@ -176,7 +172,7 @@ export function AccessGate({ api, children }) {
     return () => {
       active = false;
     };
-  }, []);
+  }, [api]);
 
   if (status === "loading") {
     return (
@@ -242,16 +238,14 @@ export function AccessAdmin({ api }) {
     }
   }
 
-  if (loading) {
-    return <p>Loading access records...</p>;
-  }
+  if (loading) return <p>Loading access records...</p>;
 
   return (
     <section className="access-admin">
       <div className="access-heading">
         <div>
           <h2>Simulator Access</h2>
-          <p>Manage access to the educational paper-trading simulator.</p>
+          <p>Manage educational simulator access.</p>
         </div>
         <ShieldCheck size={28} />
       </div>

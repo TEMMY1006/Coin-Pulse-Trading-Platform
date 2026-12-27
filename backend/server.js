@@ -15,14 +15,16 @@ const DATABASE_URL = process.env.DATABASE_URL;
 const TWELVE_DATA_API_KEY = process.env.TWELVE_DATA_API_KEY;
 
 if (!JWT_SECRET || !DATABASE_URL) {
-  console.error("ERROR: JWT_SECRET and DATABASE_URL are required.");
-  process.exit(1);
+  throw new Error("JWT_SECRET and DATABASE_URL are required.");
 }
 
 if (typeof fetch !== "function") {
-  console.error("ERROR: Node.js 18 or newer is required.");
-  process.exit(1);
+  throw new Error("Node.js 18 or newer is required.");
 }
+
+// ==================================================
+// DATABASE
+// ==================================================
 
 const pool = new Pool({
   connectionString: DATABASE_URL,
@@ -30,20 +32,25 @@ const pool = new Pool({
     process.env.DATABASE_SSL === "true"
       ? { rejectUnauthorized: false }
       : undefined,
+  max: Number(process.env.DB_POOL_MAX) || 5,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 10000,
 });
 
 const allowedOrigins = (
   process.env.FRONTEND_URL || "http://localhost:5173"
 )
   .split(",")
-  .map((origin) => origin.trim())
+  .map((origin) => origin.trim().replace(/\/$/, ""))
   .filter(Boolean);
 
 app.use(
   cors({
     origin(origin, callback) {
-      // Allow server-to-server and local tools without an Origin header.
-      if (!origin || allowedOrigins.includes(origin)) {
+      if (
+        !origin ||
+        allowedOrigins.includes(origin.replace(/\/$/, ""))
+      ) {
         return callback(null, true);
       }
 
@@ -56,7 +63,7 @@ app.use(
   })
 );
 
-app.use(express.json({ limit: "20kb" }));
+app.use(express.json({ limit: "6mb" }));
 
 // ==================================================
 // CONFIGURATION
@@ -71,11 +78,20 @@ const MARKETS = [
   { symbol: "XAU/USD", name: "Gold", category: "Commodity" },
 ];
 
-const PRICE_CACHE_DURATION = 60000;
-const CANDLE_CACHE_DURATION = 30000;
+// Cache durations
+const PRICE_CACHE_DURATION = 5 * 60 * 1000;
+const CANDLE_CACHE_DURATION = 5 * 60 * 1000;
+
+// Rate-limit cooldown
+const NORMAL_COOLDOWN = 60 * 1000;
+
+let providerCooldownUntil = 0;
 
 const priceCache = new Map();
 const candleCache = new Map();
+
+const priceRequests = new Map();
+const candleRequests = new Map();
 
 const ALLOWED_INTERVALS = [
   "1min",
@@ -100,11 +116,9 @@ const asyncHandler = (fn) => (req, res, next) =>
   Promise.resolve(fn(req, res, next)).catch(next);
 
 const createToken = (user) =>
-  jwt.sign(
-    { id: user.id },
-    JWT_SECRET,
-    { expiresIn: "7d" }
-  );
+  jwt.sign({ id: user.id }, JWT_SECRET, {
+    expiresIn: "7d",
+  });
 
 async function logActivity(userId, action, details = "") {
   await pool.query(
@@ -146,338 +160,49 @@ function getMarket(symbol) {
   );
 }
 
-// ==================================================
-// TWELVE DATA REQUEST HELPER
-// ==================================================
+function getNextUtcMidnight() {
+  const now = new Date();
 
-async function twelveDataRequest(endpoint, params = {}) {
-  if (!TWELVE_DATA_API_KEY) {
-    throw new Error(
-      "Twelve Data API key is not configured. Add TWELVE_DATA_API_KEY to your backend environment variables."
-    );
-  }
-
-  const url = new URL(
-    `https://api.twelvedata.com/${endpoint}`
+  return Date.UTC(
+    now.getUTCFullYear(),
+    now.getUTCMonth(),
+    now.getUTCDate() + 1
   );
-
-  Object.entries(params).forEach(([key, value]) => {
-    url.searchParams.set(key, String(value));
-  });
-
-  url.searchParams.set("apikey", TWELVE_DATA_API_KEY);
-
-  let response;
-
-  try {
-    response = await fetch(url, {
-      method: "GET",
-      headers: {
-        Accept: "application/json",
-      },
-      signal: AbortSignal.timeout(15000),
-    });
-  } catch (error) {
-    if (
-      error.name === "TimeoutError" ||
-      error.name === "AbortError"
-    ) {
-      throw new Error(
-        "Twelve Data request timed out. Please try again."
-      );
-    }
-
-    console.error("TWELVE DATA CONNECTION ERROR:", error.message);
-
-    throw new Error(
-      "Could not connect to Twelve Data. Check your server internet connection."
-    );
-  }
-
-  let data;
-
-  try {
-    data = await response.json();
-  } catch {
-    throw new Error(
-      "Twelve Data returned an invalid response."
-    );
-  }
-
-  if (!response.ok) {
-    throw new Error(
-      `Twelve Data returned HTTP ${response.status}.`
-    );
-  }
-
-  const providerCode = Number(data.code);
-
-  const providerError =
-    data.status === "error" ||
-    (Number.isFinite(providerCode) && providerCode >= 400) ||
-    (
-      Boolean(data.message) &&
-      data.price == null &&
-      !Array.isArray(data.values)
-    );
-
-  if (providerError) {
-    const providerMessage =
-      data.message ||
-      data.error ||
-      "Unknown provider error.";
-
-    console.error("TWELVE DATA PROVIDER ERROR:", {
-      endpoint,
-      code: data.code || null,
-      message: providerMessage,
-    });
-
-    if (
-      providerCode === 429 ||
-      /limit|credits|api calls|frequency/i.test(providerMessage)
-    ) {
-      throw new Error(
-        "Twelve Data API usage limit reached. Please try again later."
-      );
-    }
-
-    if (
-      /apikey|api key|unauthorized|invalid key/i.test(providerMessage)
-    ) {
-      throw new Error(
-        "Twelve Data rejected the API key. Check TWELVE_DATA_API_KEY."
-      );
-    }
-
-    throw new Error(
-      `Twelve Data: ${providerMessage}`
-    );
-  }
-
-  return data;
 }
 
-// ==================================================
-// TWELVE DATA: LIVE PRICE
-// ==================================================
-
-async function getMarketPrice(symbol) {
-  const market = getMarket(symbol);
-
-  if (!market) {
-    throw new Error("Unsupported market symbol.");
-  }
-
-  const cached = priceCache.get(market.symbol);
-
-  if (
-    cached &&
-    Date.now() - cached.timestamp < PRICE_CACHE_DURATION
-  ) {
-    return cached.price;
-  }
-
-  const data = await twelveDataRequest("price", {
-    symbol: market.symbol,
-  });
-
-  const price = Number(data.price);
-
-  if (!Number.isFinite(price) || price <= 0) {
-    throw new Error(
-      `Twelve Data returned an invalid price for ${market.symbol}.`
-    );
-  }
-
-  priceCache.set(market.symbol, {
-    price,
-    timestamp: Date.now(),
-  });
-
-  return price;
+function getCooldownSeconds() {
+  return Math.max(
+    1,
+    Math.ceil((providerCooldownUntil - Date.now()) / 1000)
+  );
 }
 
-// ==================================================
-// TWELVE DATA: CANDLE TIME CONVERSION
-// ==================================================
-
-function parseCandleTime(value) {
-  const datetime = String(value || "").trim();
-
-  if (!datetime) {
-    return null;
-  }
-
-  // Twelve Data commonly returns YYYY-MM-DD HH:mm:ss.
-  const match = datetime.match(
-    /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/
-  );
-
-  if (match) {
-    const [
-      ,
-      year,
-      month,
-      day,
-      hour,
-      minute,
-      second,
-    ] = match;
-
-    return Math.floor(
-      Date.UTC(
-        Number(year),
-        Number(month) - 1,
-        Number(day),
-        Number(hour),
-        Number(minute),
-        Number(second)
-      ) / 1000
-    );
-  }
-
-  const parsed = Date.parse(datetime);
-
-  return Number.isFinite(parsed)
-    ? Math.floor(parsed / 1000)
-    : null;
+function isProviderCoolingDown() {
+  return Date.now() < providerCooldownUntil;
 }
 
-// ==================================================
-// TWELVE DATA: HISTORICAL CANDLESTICKS
-// ==================================================
-
-async function getMarketCandles(
-  symbol,
-  interval = "1min",
-  outputsize = 100
-) {
-  const market = getMarket(symbol);
-
-  if (!market) {
-    throw new Error("Unsupported market symbol.");
-  }
-
-  if (!ALLOWED_INTERVALS.includes(interval)) {
-    throw new Error("Unsupported candle interval.");
-  }
-
-  const safeOutputsize = Math.min(
-    Math.max(Number(outputsize) || 100, 10),
-    500
+function isRateLimitMessage(message) {
+  return /limit|credits|api calls|frequency|too many requests|429/i.test(
+    String(message || "")
   );
-
-  const cacheKey =
-    `${market.symbol}:${interval}:${safeOutputsize}`;
-
-  const cached = candleCache.get(cacheKey);
-
-  if (
-    cached &&
-    Date.now() - cached.timestamp < CANDLE_CACHE_DURATION
-  ) {
-    return cached.candles;
-  }
-
-  const data = await twelveDataRequest("time_series", {
-    symbol: market.symbol,
-    interval,
-    outputsize: safeOutputsize,
-    timezone: "UTC",
-    order: "ASC",
-  });
-
-  if (!Array.isArray(data.values)) {
-    console.error(
-      "INVALID CANDLE RESPONSE:",
-      JSON.stringify(data).slice(0, 1000)
-    );
-
-    throw new Error(
-      "Twelve Data did not return historical candle data for this market and interval."
-    );
-  }
-
-  const candles = data.values
-    .map((item) => {
-      const time = parseCandleTime(item.datetime);
-
-      const open = Number(item.open);
-      const high = Number(item.high);
-      const low = Number(item.low);
-      const close = Number(item.close);
-
-      if (
-        time === null ||
-        !Number.isFinite(open) ||
-        !Number.isFinite(high) ||
-        !Number.isFinite(low) ||
-        !Number.isFinite(close) ||
-        open <= 0 ||
-        high <= 0 ||
-        low <= 0 ||
-        close <= 0 ||
-        high < Math.max(open, close, low) ||
-        low > Math.min(open, close, high)
-      ) {
-        return null;
-      }
-
-      return {
-        time,
-        open,
-        high,
-        low,
-        close,
-      };
-    })
-    .filter(Boolean)
-    .sort((a, b) => a.time - b.time);
-
-  if (!candles.length) {
-    throw new Error(
-      "No valid historical candles were returned by Twelve Data."
-    );
-  }
-
-  // Lightweight Charts needs unique, ascending timestamps.
-  const uniqueCandles = candles.filter(
-    (candle, index, array) =>
-      index === 0 ||
-      candle.time !== array[index - 1].time
-  );
-
-  candleCache.set(cacheKey, {
-    candles: uniqueCandles,
-    timestamp: Date.now(),
-  });
-
-  return uniqueCandles;
 }
 
-// ==================================================
-// PAPER TRADING CALCULATIONS
-// ==================================================
+function activateProviderCooldown(message = "") {
+  const dailyLimit = /daily|800.*credit|daily.*limit/i.test(message);
 
-function calculateProfitLoss(
-  side,
-  entryPrice,
-  currentPrice,
-  stake
-) {
-  const movement =
-    side === "buy"
-      ? (currentPrice - entryPrice) / entryPrice
-      : (entryPrice - currentPrice) / entryPrice;
+  providerCooldownUntil = dailyLimit
+    ? getNextUtcMidnight()
+    : Date.now() + NORMAL_COOLDOWN;
 
-  return roundMoney(
-    Math.max(-stake, movement * stake)
+  console.warn(
+    "TWELVE DATA COOLDOWN:",
+    getCooldownSeconds(),
+    "seconds"
   );
 }
 
 // ==================================================
-// DATABASE SETUP
+// DATABASE INITIALIZATION
 // ==================================================
 
 async function initializeDatabase() {
@@ -523,6 +248,35 @@ async function initializeDatabase() {
       created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
 
+    CREATE TABLE IF NOT EXISTS subscription_payments (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      plan VARCHAR(20) NOT NULL CHECK (plan IN ('monthly', 'yearly')),
+      amount_ngn INTEGER NOT NULL CHECK (amount_ngn IN (1000, 10000)),
+      file_name TEXT NOT NULL,
+      mime_type VARCHAR(100) NOT NULL,
+      file_base64 TEXT NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'pending'
+        CHECK (status IN ('pending', 'approved', 'rejected')),
+      review_note TEXT,
+      reviewed_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+      created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+      reviewed_at TIMESTAMP
+    );
+
+    CREATE TABLE IF NOT EXISTS user_subscriptions (
+      id SERIAL PRIMARY KEY,
+      user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+      plan VARCHAR(20) NOT NULL CHECK (plan IN ('monthly', 'yearly')),
+      starts_at TIMESTAMPTZ NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      status VARCHAR(20) NOT NULL DEFAULT 'active',
+      updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE INDEX IF NOT EXISTS subscription_payments_status_idx
+      ON subscription_payments(status, created_at DESC);
+
     CREATE TABLE IF NOT EXISTS trading_positions (
       id SERIAL PRIMARY KEY,
       user_id INTEGER NOT NULL
@@ -545,14 +299,6 @@ async function initializeDatabase() {
 
     CREATE INDEX IF NOT EXISTS trading_positions_date_idx
     ON trading_positions(opened_at DESC);
-
-    CREATE TABLE IF NOT EXISTS simulator_access (
-      user_id INTEGER PRIMARY KEY
-        REFERENCES users(id) ON DELETE CASCADE,
-      status VARCHAR(20) NOT NULL DEFAULT 'locked'
-        CHECK (status IN ('active', 'locked')),
-      updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-    );
   `);
 
   await pool.query(`
@@ -581,10 +327,12 @@ async function initializeDatabase() {
   `);
 
   await pool.query(`
-    UPDATE users SET role = 'user'
+    UPDATE users
+    SET role = 'user'
     WHERE role IS NULL OR TRIM(role) = '';
 
-    UPDATE users SET status = 'active'
+    UPDATE users
+    SET status = 'active'
     WHERE status IS NULL OR TRIM(status) = '';
   `);
 
@@ -599,24 +347,405 @@ async function initializeDatabase() {
     SELECT u.id, 10000, 'USD'
     FROM users u
     WHERE NOT EXISTS (
-      SELECT 1
-      FROM wallets w
-      WHERE w.user_id = u.id
+      SELECT 1 FROM wallets w WHERE w.user_id = u.id
     );
-  `);
-
-  // Existing accounts without a simulator access record
-  // retain their previous access.
-  await pool.query(`
-    INSERT INTO simulator_access (user_id, status)
-    SELECT id, 'active'
-    FROM users
-    ON CONFLICT (user_id) DO NOTHING;
   `);
 
   console.log("DATABASE TABLES READY");
   console.log("TRADING TABLES READY");
-  console.log("SIMULATOR ACCESS TABLE READY");
+}
+
+// Initialize the database once per running application instance.
+// This also works with Vercel's request-based execution.
+let databaseReady;
+
+function ensureDatabase() {
+  if (!databaseReady) {
+    databaseReady = initializeDatabase().catch((error) => {
+      databaseReady = null;
+      throw error;
+    });
+  }
+
+  return databaseReady;
+}
+
+app.use((req, res, next) => {
+  ensureDatabase()
+    .then(() => next())
+    .catch(next);
+});
+
+// ==================================================
+// TWELVE DATA REQUEST HELPER
+// ==================================================
+
+async function twelveDataRequest(endpoint, params = {}) {
+  if (!TWELVE_DATA_API_KEY) {
+    throw new Error("Twelve Data API key is not configured.");
+  }
+
+  if (isProviderCoolingDown()) {
+    const error = new Error(
+      `Twelve Data is temporarily rate-limited. Retry in ${getCooldownSeconds()} seconds.`
+    );
+
+    error.rateLimited = true;
+    throw error;
+  }
+
+  const url = new URL(
+    `https://api.twelvedata.com/${endpoint}`
+  );
+
+  Object.entries(params).forEach(([key, value]) => {
+    url.searchParams.set(key, String(value));
+  });
+
+  url.searchParams.set("apikey", TWELVE_DATA_API_KEY);
+
+  let response;
+
+  try {
+    response = await fetch(url, {
+      method: "GET",
+      headers: { Accept: "application/json" },
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch (error) {
+    if (
+      error.name === "TimeoutError" ||
+      error.name === "AbortError"
+    ) {
+      throw new Error("Twelve Data request timed out.");
+    }
+
+    console.error("TWELVE DATA CONNECTION ERROR:", error.message);
+    throw new Error("Could not connect to Twelve Data.");
+  }
+
+  let data;
+
+  try {
+    data = await response.json();
+  } catch {
+    throw new Error("Twelve Data returned an invalid response.");
+  }
+
+  const providerCode = Number(data.code);
+
+  const providerMessage =
+    data.message || data.error || "";
+
+  const providerError =
+    !response.ok ||
+    data.status === "error" ||
+    (Number.isFinite(providerCode) && providerCode >= 400);
+
+  if (providerError) {
+    console.error("TWELVE DATA ERROR:", {
+      endpoint,
+      httpStatus: response.status,
+      code: data.code || null,
+      message: providerMessage,
+    });
+
+    if (
+      response.status === 429 ||
+      providerCode === 429 ||
+      isRateLimitMessage(providerMessage)
+    ) {
+      activateProviderCooldown(providerMessage);
+
+      const error = new Error(
+        `Twelve Data rate limit reached. Retry in ${getCooldownSeconds()} seconds.`
+      );
+
+      error.rateLimited = true;
+      throw error;
+    }
+
+    if (
+      response.status === 401 ||
+      /apikey|api key|unauthorized|invalid key/i.test(providerMessage)
+    ) {
+      throw new Error("Twelve Data rejected the API key.");
+    }
+
+    throw new Error(
+      `Twelve Data: ${providerMessage || "Provider request failed."}`
+    );
+  }
+
+  return data;
+}
+
+// ==================================================
+// LIVE MARKET PRICES
+// ==================================================
+
+async function getMarketPrice(symbol) {
+  const market = getMarket(symbol);
+
+  if (!market) {
+    throw new Error("Unsupported market symbol.");
+  }
+
+  const cached = priceCache.get(market.symbol);
+
+  if (
+    cached &&
+    Date.now() - cached.timestamp < PRICE_CACHE_DURATION
+  ) {
+    return cached.price;
+  }
+
+  // Reuse an already-running request for this symbol.
+  if (priceRequests.has(market.symbol)) {
+    return priceRequests.get(market.symbol);
+  }
+
+  const request = (async () => {
+    try {
+      const data = await twelveDataRequest("price", {
+        symbol: market.symbol,
+      });
+
+      const price = Number(data.price);
+
+      if (!Number.isFinite(price) || price <= 0) {
+        throw new Error("Twelve Data returned an invalid price.");
+      }
+
+      priceCache.set(market.symbol, {
+        price,
+        timestamp: Date.now(),
+      });
+
+      return price;
+    } catch (error) {
+      // Use an older cached value if the provider is unavailable.
+      if (cached && (error.rateLimited || isProviderCoolingDown())) {
+        console.warn(
+          `Using cached price for ${market.symbol}.`
+        );
+
+        return cached.price;
+      }
+
+      throw error;
+    } finally {
+      priceRequests.delete(market.symbol);
+    }
+  })();
+
+  priceRequests.set(market.symbol, request);
+
+  return request;
+}
+
+function isPriceStale(symbol) {
+  const cached = priceCache.get(symbol);
+
+  return Boolean(
+    cached &&
+    Date.now() - cached.timestamp >= PRICE_CACHE_DURATION
+  );
+}
+
+// ==================================================
+// CANDLE TIME CONVERSION
+// ==================================================
+
+function parseCandleTime(value) {
+  const datetime = String(value || "").trim();
+
+  if (!datetime) return null;
+
+  const match = datetime.match(
+    /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})$/
+  );
+
+  if (match) {
+    const [
+      ,
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second,
+    ] = match;
+
+    const timestamp = Date.UTC(
+      Number(year),
+      Number(month) - 1,
+      Number(day),
+      Number(hour),
+      Number(minute),
+      Number(second)
+    );
+
+    return Math.floor(timestamp / 1000);
+  }
+
+  const parsed = Date.parse(datetime);
+
+  return Number.isFinite(parsed)
+    ? Math.floor(parsed / 1000)
+    : null;
+}
+
+// ==================================================
+// HISTORICAL CANDLESTICKS
+// ==================================================
+
+async function getMarketCandles(
+  symbol,
+  interval = "1min",
+  outputsize = 100
+) {
+  const market = getMarket(symbol);
+
+  if (!market) {
+    throw new Error("Unsupported market symbol.");
+  }
+
+  if (!ALLOWED_INTERVALS.includes(interval)) {
+    throw new Error("Unsupported candle interval.");
+  }
+
+  const safeOutputsize = Math.min(
+    Math.max(Number(outputsize) || 100, 10),
+    500
+  );
+
+  const cacheKey =
+    `${market.symbol}:${interval}:${safeOutputsize}`;
+
+  const cached = candleCache.get(cacheKey);
+
+  if (
+    cached &&
+    Date.now() - cached.timestamp < CANDLE_CACHE_DURATION
+  ) {
+    return cached.candles;
+  }
+
+  if (candleRequests.has(cacheKey)) {
+    return candleRequests.get(cacheKey);
+  }
+
+  const request = (async () => {
+    try {
+      const data = await twelveDataRequest("time_series", {
+        symbol: market.symbol,
+        interval,
+        outputsize: safeOutputsize,
+        timezone: "UTC",
+        order: "ASC",
+      });
+
+      if (!Array.isArray(data.values)) {
+        throw new Error(
+          "Twelve Data did not return historical candle data."
+        );
+      }
+
+      const candles = data.values
+        .map((item) => {
+          const time = parseCandleTime(item.datetime);
+
+          const open = Number(item.open);
+          const high = Number(item.high);
+          const low = Number(item.low);
+          const close = Number(item.close);
+
+          if (
+            time === null ||
+            !Number.isFinite(open) ||
+            !Number.isFinite(high) ||
+            !Number.isFinite(low) ||
+            !Number.isFinite(close) ||
+            open <= 0 ||
+            high <= 0 ||
+            low <= 0 ||
+            close <= 0 ||
+            high < Math.max(open, close, low) ||
+            low > Math.min(open, close, high)
+          ) {
+            return null;
+          }
+
+          return { time, open, high, low, close };
+        })
+        .filter(Boolean)
+        .sort((a, b) => a.time - b.time);
+
+      if (!candles.length) {
+        throw new Error("No valid historical candles were returned.");
+      }
+
+      const uniqueCandles = candles.filter(
+        (candle, index, array) =>
+          index === 0 ||
+          candle.time !== array[index - 1].time
+      );
+
+      candleCache.set(cacheKey, {
+        candles: uniqueCandles,
+        timestamp: Date.now(),
+      });
+
+      return uniqueCandles;
+    } catch (error) {
+      if (cached && (error.rateLimited || isProviderCoolingDown())) {
+        console.warn(
+          `Using cached candles for ${market.symbol}.`
+        );
+
+        return cached.candles;
+      }
+
+      throw error;
+    } finally {
+      candleRequests.delete(cacheKey);
+    }
+  })();
+
+  candleRequests.set(cacheKey, request);
+
+  return request;
+}
+
+function areCandlesStale(symbol, interval, outputsize) {
+  const key = `${symbol}:${interval}:${outputsize}`;
+  const cached = candleCache.get(key);
+
+  return Boolean(
+    cached &&
+    Date.now() - cached.timestamp >= CANDLE_CACHE_DURATION
+  );
+}
+
+// ==================================================
+// PAPER TRADING CALCULATIONS
+// ==================================================
+
+function calculateProfitLoss(
+  side,
+  entryPrice,
+  currentPrice,
+  stake
+) {
+  const movement =
+    side === "buy"
+      ? (currentPrice - entryPrice) / entryPrice
+      : (entryPrice - currentPrice) / entryPrice;
+
+  return roundMoney(
+    Math.max(-stake, movement * stake)
+  );
 }
 
 // ==================================================
@@ -672,7 +801,6 @@ const requireAuth = asyncHandler(async (req, res, next) => {
   }
 
   req.user = user;
-
   next();
 });
 
@@ -687,46 +815,16 @@ const requireAdmin = (req, res, next) => {
 };
 
 // ==================================================
-// SIMULATOR ACCESS MIDDLEWARE
-// ==================================================
-
-const requireSimulatorAccess = asyncHandler(
-  async (req, res, next) => {
-    if (req.user.role === "admin") {
-      return next();
-    }
-
-    const result = await pool.query(
-      `SELECT status
-       FROM simulator_access
-       WHERE user_id = $1`,
-      [req.user.id]
-    );
-
-    if (
-      !result.rows.length ||
-      result.rows[0].status !== "active"
-    ) {
-      return res.status(403).json({
-        message:
-          "Your simulator access is locked. Please contact an administrator.",
-        status: "locked",
-      });
-    }
-
-    next();
-  }
-);
-
-// ==================================================
 // HEALTH CHECK
 // ==================================================
 
 app.get("/", (req, res) => {
   res.json({
     message: "CoinPulse API is running.",
-    mode: "Educational paper trading",
+    mode: "Demo trading with subscription access workflow",
     realMoneyTrading: false,
+    subscriptionSystem: true,
+    receiptVerification: "manual-bank-record-review",
   });
 });
 
@@ -739,14 +837,19 @@ app.get(
       status: "healthy",
       database: "connected",
       marketDataConfigured: Boolean(TWELVE_DATA_API_KEY),
+      providerCoolingDown: isProviderCoolingDown(),
+      providerRetryAfter: isProviderCoolingDown()
+        ? getCooldownSeconds()
+        : 0,
       mode: "paper-trading",
       realMoneyTrading: false,
+      subscriptionSystem: true,
     });
   })
 );
 
 // ==================================================
-// AUTHENTICATION ROUTES
+// REGISTER
 // ==================================================
 
 app.post(
@@ -791,7 +894,6 @@ app.post(
     }
 
     const passwordHash = await bcrypt.hash(password, 12);
-
     const client = await pool.connect();
 
     try {
@@ -818,29 +920,23 @@ app.post(
       );
 
       await client.query(
-        `INSERT INTO simulator_access (user_id, status)
-         VALUES ($1, 'locked')`,
-        [user.id]
-      );
-
-      await client.query(
         `INSERT INTO activity_logs (user_id, action, details)
          VALUES ($1, $2, $3)`,
         [
           user.id,
           "REGISTER",
-          "New account created. Simulator access is awaiting administrator approval.",
+          "New educational paper-trading account created.",
         ]
       );
 
       await client.query("COMMIT");
 
       res.status(201).json({
-        message:
-          "Account created successfully. Simulator access is awaiting administrator approval.",
+        message: "Account created successfully.",
         token: createToken(user),
         user: safeUser(user),
-        simulatorAccess: "locked",
+        mode: "paper-trading",
+        realMoneyTrading: false,
       });
     } catch (error) {
       await client.query("ROLLBACK");
@@ -857,6 +953,10 @@ app.post(
     }
   })
 );
+
+// ==================================================
+// LOGIN
+// ==================================================
 
 app.post(
   "/api/auth/login",
@@ -899,34 +999,21 @@ app.post(
       });
     }
 
-    await logActivity(
-      user.id,
-      "LOGIN",
-      "User logged in."
-    );
-
-    let simulatorAccess = "active";
-
-    if (user.role !== "admin") {
-      const accessResult = await pool.query(
-        `SELECT status
-         FROM simulator_access
-         WHERE user_id = $1`,
-        [user.id]
-      );
-
-      simulatorAccess =
-        accessResult.rows[0]?.status || "locked";
-    }
+    await logActivity(user.id, "LOGIN", "User logged in.");
 
     res.json({
       message: "Login successful.",
       token: createToken(user),
       user: safeUser(user),
-      simulatorAccess,
+      mode: "paper-trading",
+      realMoneyTrading: false,
     });
   })
 );
+
+// ==================================================
+// CURRENT USER
+// ==================================================
 
 app.get(
   "/api/auth/me",
@@ -937,6 +1024,10 @@ app.get(
     });
   }
 );
+
+// ==================================================
+// LOGOUT
+// ==================================================
 
 app.post(
   "/api/auth/logout",
@@ -1001,6 +1092,176 @@ app.patch(
 );
 
 // ==================================================
+// SUBSCRIPTIONS AND RECEIPT REVIEW
+// ==================================================
+
+const SUBSCRIPTION_PLANS = {
+  monthly: { amount: 1000, term: "month" },
+  yearly: { amount: 10000, term: "year" },
+};
+
+async function getSubscriptionForUser(userId) {
+  const result = await pool.query(
+    `SELECT plan, starts_at, expires_at,
+            (status = 'active' AND expires_at > NOW()) AS active
+     FROM user_subscriptions WHERE user_id = $1`,
+    [userId]
+  );
+  return result.rows[0] || null;
+}
+
+app.get("/api/subscription/status", requireAuth, asyncHandler(async (req, res) => {
+  const [subscription, latest] = await Promise.all([
+    getSubscriptionForUser(req.user.id),
+    pool.query(
+      `SELECT id, plan, status, review_note, created_at
+       FROM subscription_payments WHERE user_id = $1
+       ORDER BY created_at DESC LIMIT 1`,
+      [req.user.id]
+    )
+  ]);
+  res.json({
+    subscription: subscription ? {
+      ...subscription,
+      active: Boolean(subscription.active),
+      expiresAt: subscription.expires_at
+    } : { active: false },
+    latestPayment: latest.rows[0] || null,
+    plans: SUBSCRIPTION_PLANS,
+    paymentInstructions: {
+      bank: "Moniepoint",
+      accountNumber: "9158683403",
+      accountName: "SOLOMON OYEDOKUN"
+    },
+    receiptVerification: "manual-bank-record-review"
+  });
+}));
+
+app.post("/api/subscription/receipt", requireAuth, asyncHandler(async (req, res) => {
+  const { plan, fileName, mimeType, fileBase64 } = req.body || {};
+  const selectedPlan = SUBSCRIPTION_PLANS[plan];
+  const allowedTypes = ["image/jpeg", "image/png", "image/webp", "application/pdf"];
+
+  if (!selectedPlan) return res.status(400).json({ message: "Choose a valid subscription plan." });
+  if (!fileName || typeof fileName !== "string" || fileName.length > 180) {
+    return res.status(400).json({ message: "A valid receipt filename is required." });
+  }
+  if (!allowedTypes.includes(mimeType) || typeof fileBase64 !== "string") {
+    return res.status(400).json({ message: "Upload a JPG, PNG, WEBP, or PDF receipt." });
+  }
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(fileBase64) || fileBase64.length > 5_600_000) {
+    return res.status(400).json({ message: "Receipt file is invalid or exceeds 4 MB." });
+  }
+
+  const existing = await pool.query(
+    `SELECT id FROM subscription_payments
+     WHERE user_id = $1 AND status = 'pending' LIMIT 1`,
+    [req.user.id]
+  );
+  if (existing.rows.length) {
+    return res.status(409).json({ message: "You already have a receipt awaiting review." });
+  }
+
+  const result = await pool.query(
+    `INSERT INTO subscription_payments
+     (user_id, plan, amount_ngn, file_name, mime_type, file_base64)
+     VALUES ($1, $2, $3, $4, $5, $6)
+     RETURNING id, plan, status, created_at`,
+    [req.user.id, plan, selectedPlan.amount, fileName, mimeType, fileBase64]
+  );
+  await logActivity(req.user.id, "SUBSCRIPTION_RECEIPT_SUBMITTED", `Receipt submitted for ${plan} plan; awaiting bank-record verification.`);
+  res.status(201).json({
+    message: "Receipt submitted. Your live subscription remains locked until the transfer is verified.",
+    payment: result.rows[0]
+  });
+}));
+
+app.get("/api/admin/subscription-payments", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const result = await pool.query(
+    `SELECT p.id, p.plan, p.amount_ngn, p.file_name, p.mime_type,
+            p.file_base64, p.status, p.review_note, p.created_at,
+            u.full_name, u.email
+     FROM subscription_payments p
+     JOIN users u ON u.id = p.user_id
+     ORDER BY p.created_at DESC LIMIT 100`
+  );
+  res.json({ payments: result.rows });
+}));
+
+app.patch("/api/admin/subscription-payments/:id", requireAuth, requireAdmin, asyncHandler(async (req, res) => {
+  const paymentId = Number(req.params.id);
+  const { decision, note } = req.body || {};
+  if (!Number.isInteger(paymentId) || paymentId <= 0 || !["approve", "reject"].includes(decision)) {
+    return res.status(400).json({ message: "Invalid payment review request." });
+  }
+
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const found = await client.query(
+      `SELECT * FROM subscription_payments WHERE id = $1 FOR UPDATE`,
+      [paymentId]
+    );
+    if (!found.rows.length) {
+      await client.query("ROLLBACK");
+      return res.status(404).json({ message: "Payment request not found." });
+    }
+    const payment = found.rows[0];
+    if (payment.status !== "pending") {
+      await client.query("ROLLBACK");
+      return res.status(409).json({ message: "This payment has already been reviewed." });
+    }
+
+    if (decision === "approve") {
+      const plan = SUBSCRIPTION_PLANS[payment.plan];
+      if (!plan || Number(payment.amount_ngn) !== plan.amount) {
+        await client.query("ROLLBACK");
+        return res.status(400).json({ message: "Payment amount does not match the selected plan." });
+      }
+      await client.query(
+        `INSERT INTO user_subscriptions (user_id, plan, starts_at, expires_at, status)
+         VALUES (
+           $1, $2, NOW(),
+           NOW() + CASE WHEN $3 = 'monthly' THEN INTERVAL '1 month' ELSE INTERVAL '1 year' END,
+           'active'
+         )
+         ON CONFLICT (user_id) DO UPDATE
+         SET plan = EXCLUDED.plan,
+             starts_at = CASE
+               WHEN user_subscriptions.expires_at > NOW()
+                 THEN user_subscriptions.starts_at
+               ELSE NOW()
+             END,
+             expires_at = GREATEST(user_subscriptions.expires_at, NOW())
+               + CASE WHEN $3 = 'monthly' THEN INTERVAL '1 month' ELSE INTERVAL '1 year' END,
+             status = 'active',
+             updated_at = NOW()`,
+        [payment.user_id, payment.plan, payment.plan]
+      );
+    }
+
+    await client.query(
+      `UPDATE subscription_payments
+       SET status = $1, review_note = $2, reviewed_by = $3, reviewed_at = NOW()
+       WHERE id = $4`,
+      [decision === "approve" ? "approved" : "rejected", String(note || "").slice(0, 500), req.user.id, paymentId]
+    );
+    await client.query(
+      `INSERT INTO activity_logs (user_id, action, details)
+       VALUES ($1, $2, $3)`,
+      [payment.user_id, decision === "approve" ? "SUBSCRIPTION_ACTIVATED" : "SUBSCRIPTION_REJECTED", `Subscription payment #${paymentId} ${decision}d by administrator.`]
+    );
+    await client.query("COMMIT");
+    res.json({ message: decision === "approve" ? "Subscription activated for the selected term." : "Payment receipt rejected." });
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    client.release();
+  }
+}));
+
+// ==================================================
 // VIRTUAL WALLET
 // ==================================================
 
@@ -1036,7 +1297,6 @@ app.get(
 app.get(
   "/api/markets",
   requireAuth,
-  requireSimulatorAccess,
   asyncHandler(async (req, res) => {
     const results = await Promise.all(
       MARKETS.map(async (market) => {
@@ -1047,6 +1307,7 @@ app.get(
             ...market,
             price,
             available: true,
+            stale: isPriceStale(market.symbol),
             message: null,
           };
         } catch (error) {
@@ -1059,6 +1320,7 @@ app.get(
             ...market,
             price: null,
             available: false,
+            stale: false,
             message: error.message,
           };
         }
@@ -1075,6 +1337,10 @@ app.get(
       availableMarkets,
       totalMarkets: results.length,
       providerConfigured: Boolean(TWELVE_DATA_API_KEY),
+      providerCoolingDown: isProviderCoolingDown(),
+      providerRetryAfter: isProviderCoolingDown()
+        ? getCooldownSeconds()
+        : 0,
       mode: "live-market-data-paper-trading",
       timestamp: new Date().toISOString(),
     });
@@ -1088,16 +1354,13 @@ app.get(
 app.get(
   "/api/markets/price",
   requireAuth,
-  requireSimulatorAccess,
   asyncHandler(async (req, res) => {
     const market = getMarket(req.query.symbol);
 
     if (!market) {
       return res.status(400).json({
         message: "Unsupported market symbol.",
-        supportedMarkets: MARKETS.map(
-          (item) => item.symbol
-        ),
+        supportedMarkets: MARKETS.map((item) => item.symbol),
       });
     }
 
@@ -1107,6 +1370,7 @@ app.get(
       symbol: market.symbol,
       name: market.name,
       price,
+      stale: isPriceStale(market.symbol),
       timestamp: new Date().toISOString(),
       provider: "Twelve Data",
       mode: "live-market-data-paper-trading",
@@ -1121,7 +1385,6 @@ app.get(
 app.get(
   "/api/markets/candles",
   requireAuth,
-  requireSimulatorAccess,
   asyncHandler(async (req, res) => {
     const symbol = String(
       req.query.symbol || ""
@@ -1132,10 +1395,7 @@ app.get(
     );
 
     const outputsize = Math.min(
-      Math.max(
-        Number(req.query.outputsize) || 100,
-        10
-      ),
+      Math.max(Number(req.query.outputsize) || 100, 10),
       500
     );
 
@@ -1167,6 +1427,8 @@ app.get(
       provider: "Twelve Data",
       candles,
       count: candles.length,
+      stale: areCandlesStale(symbol, interval, outputsize),
+      providerCoolingDown: isProviderCoolingDown(),
       timestamp: new Date().toISOString(),
       mode: "live-market-data-paper-trading",
     });
@@ -1174,13 +1436,12 @@ app.get(
 );
 
 // ==================================================
-// OPEN SIMULATED BUY / SELL POSITION
+// OPEN SIMULATED POSITION
 // ==================================================
 
 app.post(
   "/api/trading/open",
   requireAuth,
-  requireSimulatorAccess,
   asyncHandler(async (req, res) => {
     const symbol = String(
       req.body.symbol || ""
@@ -1312,7 +1573,6 @@ app.post(
 app.get(
   "/api/trading/positions",
   requireAuth,
-  requireSimulatorAccess,
   asyncHandler(async (req, res) => {
     const result = await pool.query(
       `SELECT *
@@ -1342,6 +1602,7 @@ app.get(
             current_price: currentPrice,
             profit_loss: profitLoss,
             price_available: true,
+            stale: isPriceStale(position.symbol),
           };
         } catch (error) {
           console.error(
@@ -1354,6 +1615,7 @@ app.get(
             current_price: null,
             profit_loss: null,
             price_available: false,
+            stale: false,
           };
         }
       })
@@ -1373,14 +1635,10 @@ app.get(
 app.post(
   "/api/trading/close/:id",
   requireAuth,
-  requireSimulatorAccess,
   asyncHandler(async (req, res) => {
     const positionId = Number(req.params.id);
 
-    if (
-      !Number.isInteger(positionId) ||
-      positionId <= 0
-    ) {
+    if (!Number.isInteger(positionId) || positionId <= 0) {
       return res.status(400).json({
         message: "Invalid position ID.",
       });
@@ -1418,7 +1676,6 @@ app.post(
       }
 
       const exitPrice = await getMarketPrice(position.symbol);
-
       const stake = Number(position.stake);
 
       const profitLoss = calculateProfitLoss(
@@ -1524,7 +1781,6 @@ app.post(
 app.get(
   "/api/trading/history",
   requireAuth,
-  requireSimulatorAccess,
   asyncHandler(async (req, res) => {
     const result = await pool.query(
       `SELECT *
@@ -1641,10 +1897,7 @@ app.patch(
     const userId = Number(req.params.id);
     const { status } = req.body;
 
-    if (
-      !Number.isInteger(userId) ||
-      userId <= 0
-    ) {
+    if (!Number.isInteger(userId) || userId <= 0) {
       return res.status(400).json({
         message: "Invalid user ID.",
       });
@@ -1720,142 +1973,6 @@ app.get(
 );
 
 // ==================================================
-// SIMULATOR ACCESS
-// ==================================================
-
-app.get(
-  "/api/subscription",
-  requireAuth,
-  asyncHandler(async (req, res) => {
-    if (req.user.role === "admin") {
-      return res.json({
-        status: "active",
-        mode: "paper-trading",
-        message: "Administrator access is active.",
-      });
-    }
-
-    const result = await pool.query(
-      `SELECT status, updated_at
-       FROM simulator_access
-       WHERE user_id = $1`,
-      [req.user.id]
-    );
-
-    const status = result.rows[0]?.status || "locked";
-
-    res.json({
-      status,
-      updatedAt: result.rows[0]?.updated_at || null,
-      mode: "paper-trading",
-      message:
-        status === "active"
-          ? "Your simulator access is active."
-          : "Your simulator access is awaiting administrator approval.",
-    });
-  })
-);
-
-// ==================================================
-// ADMIN: LIST SIMULATOR ACCESS
-// ==================================================
-
-app.get(
-  "/api/admin/subscriptions",
-  requireAuth,
-  requireAdmin,
-  asyncHandler(async (req, res) => {
-    const result = await pool.query(`
-      SELECT
-        u.id,
-        u.full_name,
-        u.email,
-        u.role,
-        u.status AS account_status,
-        u.created_at,
-        COALESCE(sa.status, 'locked') AS status,
-        sa.updated_at
-      FROM users u
-      LEFT JOIN simulator_access sa
-        ON sa.user_id = u.id
-      ORDER BY u.created_at DESC
-    `);
-
-    res.json({
-      subscriptions: result.rows,
-    });
-  })
-);
-
-// ==================================================
-// ADMIN: ACTIVATE OR LOCK SIMULATOR ACCESS
-// ==================================================
-
-app.patch(
-  "/api/admin/subscriptions/:id",
-  requireAuth,
-  requireAdmin,
-  asyncHandler(async (req, res) => {
-    const userId = Number(req.params.id);
-    const { status } = req.body;
-
-    if (
-      !Number.isInteger(userId) ||
-      userId <= 0
-    ) {
-      return res.status(400).json({
-        message: "Invalid user ID.",
-      });
-    }
-
-    if (!["active", "locked"].includes(status)) {
-      return res.status(400).json({
-        message: "Status must be active or locked.",
-      });
-    }
-
-    if (userId === Number(req.user.id)) {
-      return res.status(400).json({
-        message: "You cannot change your own simulator access.",
-      });
-    }
-
-    const result = await pool.query(
-      `INSERT INTO simulator_access (user_id, status)
-       SELECT id, $2
-       FROM users
-       WHERE id = $1
-       ON CONFLICT (user_id)
-       DO UPDATE SET
-         status = EXCLUDED.status,
-         updated_at = CURRENT_TIMESTAMP
-       RETURNING user_id, status, updated_at`,
-      [userId, status]
-    );
-
-    if (!result.rows.length) {
-      return res.status(404).json({
-        message: "User not found.",
-      });
-    }
-
-    await logActivity(
-      req.user.id,
-      "SIMULATOR_ACCESS_CHANGED",
-      `User ${userId} simulator access changed to ${status}.`
-    );
-
-    res.json({
-      message:
-        status === "active"
-          ? "Simulator access activated successfully."
-          : "Simulator access locked successfully.",
-      access: result.rows[0],
-    });
-  })
-);
-
-// ==================================================
 // NOT FOUND
 // ==================================================
 
@@ -1889,6 +2006,9 @@ app.use((error, req, res, next) => {
     return res.status(503).json({
       message,
       provider: "Twelve Data",
+      retryAfter: isProviderCoolingDown()
+        ? getCooldownSeconds()
+        : null,
     });
   }
 
@@ -1904,12 +2024,12 @@ app.use((error, req, res, next) => {
 });
 
 // ==================================================
-// START SERVER
+// STARTUP AND VERCEL EXPORT
 // ==================================================
 
 async function startServer() {
   try {
-    await initializeDatabase();
+    await ensureDatabase();
 
     app.listen(PORT, () => {
       console.log("--------------------------------");
@@ -1921,20 +2041,26 @@ async function startServer() {
         "Twelve Data configured:",
         Boolean(TWELVE_DATA_API_KEY)
       );
-      console.log("Live market data enabled");
-      console.log("Historical candles enabled");
+      console.log("Price cache: 5 minutes");
+      console.log("Candle cache: 5 minutes");
+      console.log("Duplicate request protection enabled");
+      console.log("429 cooldown protection enabled");
       console.log("Virtual paper trading enabled");
-      console.log("New user simulator access: LOCKED");
-      console.log("Admin simulator access management enabled");
+      console.log("Free simulator access enabled");
+      console.log("Subscription system enabled");
       console.log("Real-money trading disabled");
-      console.log("Price cache duration: 60 seconds");
-      console.log("Candle cache duration: 30 seconds");
       console.log("--------------------------------");
     });
   } catch (error) {
     console.error("DATABASE STARTUP ERROR:", error);
-    process.exit(1);
+    process.exitCode = 1;
   }
 }
 
-startServer();
+// Local development starts a normal HTTP server.
+// Vercel imports the Express app without starting app.listen().
+if (require.main === module) {
+  startServer();
+}
+
+module.exports = app;
